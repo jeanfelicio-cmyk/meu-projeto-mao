@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <title>Controle 3D com Mão e Three.js</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #f0f0f0; }
+        canvas { display: block; }
+        #videoElement { position: absolute; top: 10px; left: 10px; width: 160px; height: 120px; z-index: 10; transform: scaleX(-1); /* Espelha o vídeo */ }
+        #uiPanel {
+            position: absolute; bottom: 10px; left: 10px;
+            background: rgba(255, 255, 255, 0.2);
+            backdrop-filter: blur(10px);
+            padding: 15px;
+            border-radius: 10px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            color: white;
+            font-family: sans-serif;
+            z-index: 10;
+        }
+    </style>
+    <!-- Carregamento das bibliotecas Three.js e MediaPipe -->
+    <script src="cdn.jsdelivr.net"></script>
+    <script src="cdn.jsdelivr.net"></script>
+</head>
+<body>
+    <video id="videoElement" autoplay playsinline></video>
+    <div id="uiPanel">
+        Status: <span id="status">Carregando modelo...</span><br>
+        Abertura da mão: <span id="handOpennessValue">0.00</span>
+    </div>
+
+    <script>
+        const videoElement = document.getElementById('videoElement');
+        const statusElement = document.getElementById('status');
+        const handOpennessValueElement = document.getElementById('handOpennessValue');
+        let handLandmarker = undefined;
+        let runningMode = "VIDEO";
+        let lastVideoTime = -1;
+        let handOpenness = 0;
+        let handDetected = false;
+
+        // --- Configuração Three.js ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // Adiciona luzes
+        const ambientLight = new THREE.AmbientLight(0x404040); // luz suave branca
+        scene.add(ambientLight);
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.5);
+        directionalLight.position.set(0, 1, 1);
+        scene.add(directionalLight);
+
+        // Cria o objeto 3D (uma esfera)
+        const geometry = new THREE.SphereGeometry(0.5, 32, 32);
+        const material = new THREE.MeshStandardMaterial({ color: 0x00ff00 });
+        const sphere = new THREE.Mesh(geometry, material);
+        scene.add(sphere);
+
+        camera.position.z = 5;
+
+        // Ajuste de redimensionamento
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }, false);
+
+        // --- Configuração MediaPipe ---
+        async function createHandLandmarker() {
+            const vision = await FilesetResolver.forVisionTasks("cdn.jsdelivr.net");
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: `cdn.jsdelivr.net`,
+                    delegate: "GPU"
+                },
+                runningMode: runningMode,
+                numHands: 1
+            });
+            statusElement.textContent = "Modelo carregado. Iniciando câmera...";
+            enableCam();
+        }
+
+        function enableCam() {
+            if (!handLandmarker) {
+                console.log("Landmarker não carregado");
+                return;
+            }
+
+            navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } })
+                .then((stream) => {
+                    videoElement.srcObject = stream;
+                    videoElement.addEventListener("loadeddata", predictWebcam);
+                    statusElement.textContent = "Câmera iniciada. Aproxime a mão.";
+                })
+                .catch((err) => {
+                    statusElement.textContent = `Erro ao acessar a câmera: ${err}`;
+                    console.error(err);
+                });
+        }
+
+        let x_avg = 0, y_avg = 0;
+
+        function predictWebcam() {
+            if (runningMode === "VIDEO") {
+                lastVideoTime = performance.now();
+                handLandmarker.detectForVideo(videoElement, lastVideoTime, (result) => {
+                    handleDetectionResult(result);
+                });
+            }
+            requestAnimationFrame(predictWebcam);
+        }
+
+        function handleDetectionResult(result) {
+            if (result.landmarks && result.landmarks.length > 0) {
+                handDetected = true;
+                const landmarks = result.landmarks[0];
+                // Ponto 0 é o pulso, ponto 9 é a base do dedo médio (conforme descrição Gemini 3)
+                const wrist = landmarks[0];
+                const middleFingerBase = landmarks[9];
+
+                // Mapeamento das coordenadas X/Y do vídeo (0 a 1) para a cena Three.js
+                // Espelha X pois o vídeo é espelhado
+                x_avg = -(wrist.x + middleFingerBase.x) / 2 * 10 + 5;
+                y_avg = (wrist.y + middleFingerBase.y) / 2 * 10 - 5;
+
+                // Calcula abertura da mão (distância média das pontas dos dedos ao pulso)
+                let totalDistance = 0;
+                const fingerTips = [4, 8, 12, 16, 20]; // Pontas dos dedos
+                fingerTips.forEach(index => {
+                    const tip = landmarks[index];
+                    // Distância euclidiana simples 2D para estimar abertura
+                    const dist = Math.sqrt(Math.pow(tip.x - wrist.x, 2) + Math.pow(tip.y - wrist.y, 2));
+                    totalDistance += dist;
+                });
+                // Normaliza para um valor entre 0 e 1 (aproximado)
+                handOpenness = Math.min(1, Math.max(0, totalDistance / fingerTips.length * 5));
+                handOpennessValueElement.textContent = handOpenness.toFixed(2);
+
+            } else {
+                handDetected = false;
+                // Valores padrão quando a mão não é detectada
+                x_avg *= 0.95; // Retorna suavemente ao centro
+                y_avg *= 0.95;
+                handOpenness = 0;
+            }
+        }
+
+        // --- Loop de Renderização Three.js ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (handDetected) {
+                // Move a esfera suavemente para a posição da mão
+                sphere.position.x = THREE.MathUtils.lerp(sphere.position.x, x_avg - 5, 0.1);
+                sphere.position.y = THREE.MathUtils.lerp(sphere.position.y, -y_avg + 5, 0.1);
+                // Controla a escala ou cor com base na abertura da mão
+                const scale = 0.5 + handOpenness * 1.5;
+                sphere.scale.set(scale, scale, scale);
+                // Muda a cor com base na abertura (verde para fechado, vermelho para aberto)
+                sphere.material.color.setRGB(handOpenness, 1.0 - handOpenness, 0.2);
+
+            } else {
+                 sphere.material.color.set(0x00ff00);
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // Inicia tudo
+        createHandLandmarker();
+        animate();
+
+    </script>
+</body>
+</html>
